@@ -1,8 +1,25 @@
-import { access, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import {
+  access,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  stat,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 
 const DEFAULT_DIRNAME = ".questlog";
 const QUESTS_DIRNAME = "quests";
+const LOCK_FILENAME = ".lock";
+const LOCK_TIMEOUT_MS = 10_000;
+const STALE_LOCK_MS = 30_000;
+const LOCK_RETRY_BASE_MS = 5;
+const LOCK_RETRY_JITTER_MS = 15;
+const MAX_CREATE_ATTEMPTS = 1000;
 
 const INIT_README = `# questlog
 
@@ -47,9 +64,11 @@ export class QuestStore {
     await mkdir(this.questsDir, { recursive: true });
     const readmePath = path.join(this.rootDir, "README.md");
     try {
-      await access(readmePath);
-    } catch {
-      await writeFile(readmePath, INIT_README, "utf8");
+      await writeFile(readmePath, INIT_README, { encoding: "utf8", flag: "wx" });
+    } catch (err) {
+      if (!isErrorCode(err, "EEXIST")) {
+        throw err;
+      }
     }
     return this.rootDir;
   }
@@ -67,20 +86,39 @@ export class QuestStore {
     }
 
     const notes = (options.notes ?? "").trim();
-    const quests = await this.loadAll();
-    const id = String(nextId(quests));
-    const created = new Date().toISOString();
-    const quest = {
-      id,
-      status: /** @type {const} */ ("open"),
-      created,
-      completed: null,
-      title: trimmed,
-      notes,
-    };
-    const filename = `${id}-${slugify(trimmed)}.md`;
-    await this.writeQuest(filename, quest);
-    return { ...quest, filename };
+    const slug = slugify(trimmed);
+
+    return this.withLock(async () => {
+      let candidate = await this.nextAvailableId();
+      for (let attempt = 0; attempt < MAX_CREATE_ATTEMPTS; attempt += 1) {
+        const id = String(candidate);
+        const created = new Date().toISOString();
+        const quest = {
+          id,
+          status: /** @type {const} */ ("open"),
+          created,
+          completed: null,
+          title: trimmed,
+          notes,
+        };
+        const filename = `${id}-${slug}.md`;
+        try {
+          await this.writeQuest(filename, quest, { exclusive: true });
+          return { ...quest, filename };
+        } catch (err) {
+          if (isErrorCode(err, "EEXIST")) {
+            const latest = await this.nextAvailableId();
+            candidate = Math.max(candidate + 1, latest);
+            continue;
+          }
+          throw err;
+        }
+      }
+      throw new QuestlogError(
+        "Failed to allocate a unique quest ID after multiple attempts.",
+        "ID_ALLOCATION_FAILED",
+      );
+    });
   }
 
   /**
@@ -115,20 +153,22 @@ export class QuestStore {
    */
   async complete(id) {
     await this.ensureReady();
-    const quest = await this.get(id);
-    if (quest.status === "completed") {
-      throw new QuestlogError(
-        `Quest ${quest.id} is already completed.`,
-        "ALREADY_COMPLETE",
-      );
-    }
-    const updated = {
-      ...quest,
-      status: /** @type {const} */ ("completed"),
-      completed: new Date().toISOString(),
-    };
-    await this.writeQuest(quest.filename, updated);
-    return updated;
+    return this.withLock(async () => {
+      const quest = await this.get(id);
+      if (quest.status === "completed") {
+        throw new QuestlogError(
+          `Quest ${quest.id} is already completed.`,
+          "ALREADY_COMPLETE",
+        );
+      }
+      const updated = {
+        ...quest,
+        status: /** @type {const} */ ("completed"),
+        completed: new Date().toISOString(),
+      };
+      await this.writeQuest(quest.filename, updated);
+      return updated;
+    });
   }
 
   async ensureReady() {
@@ -165,6 +205,15 @@ export class QuestStore {
     return quests.sort((a, b) => Number(a.id) - Number(b.id));
   }
 
+  /** @returns {Promise<number>} */
+  async nextAvailableId() {
+    const [names, quests] = await Promise.all([
+      readdir(this.questsDir),
+      this.loadAll(),
+    ]);
+    return nextId(quests, names);
+  }
+
   /**
    * @param {string} id
    * @returns {Promise<Quest | undefined>}
@@ -176,10 +225,63 @@ export class QuestStore {
   }
 
   /**
+   * @template T
+   * @param {() => Promise<T>} fn
+   * @returns {Promise<T>}
+   */
+  async withLock(fn) {
+    const lockPath = path.join(this.rootDir, LOCK_FILENAME);
+    const deadline = Date.now() + LOCK_TIMEOUT_MS;
+
+    while (true) {
+      try {
+        const handle = await open(lockPath, "wx");
+        try {
+          await handle.writeFile(`${process.pid}\n${Date.now()}\n`, "utf8");
+        } finally {
+          await handle.close();
+        }
+        break;
+      } catch (err) {
+        if (!isErrorCode(err, "EEXIST")) {
+          throw err;
+        }
+        try {
+          const info = await stat(lockPath);
+          if (Date.now() - info.mtimeMs > STALE_LOCK_MS) {
+            await unlink(lockPath).catch(() => {});
+            continue;
+          }
+        } catch (statErr) {
+          if (isErrorCode(statErr, "ENOENT")) {
+            continue;
+          }
+        }
+        if (Date.now() >= deadline) {
+          throw new QuestlogError(
+            `Timed out waiting for questlog lock at ${lockPath}.`,
+            "LOCK_TIMEOUT",
+          );
+        }
+        await sleep(
+          LOCK_RETRY_BASE_MS + Math.floor(Math.random() * LOCK_RETRY_JITTER_MS),
+        );
+      }
+    }
+
+    try {
+      return await fn();
+    } finally {
+      await unlink(lockPath).catch(() => {});
+    }
+  }
+
+  /**
    * @param {string} filename
    * @param {Quest} quest
+   * @param {{ exclusive?: boolean }} [options]
    */
-  async writeQuest(filename, quest) {
+  async writeQuest(filename, quest, options = {}) {
     const safeName = path.basename(filename);
     const questsRoot = path.resolve(this.questsDir);
     const target = path.resolve(questsRoot, safeName);
@@ -189,7 +291,28 @@ export class QuestStore {
         "INVALID_FILENAME",
       );
     }
-    await writeFile(target, serializeQuest(quest), "utf8");
+
+    const content = serializeQuest(quest);
+    if (options.exclusive) {
+      await writeFile(target, content, { encoding: "utf8", flag: "wx" });
+      return;
+    }
+
+    const tmpName = `.${safeName}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+    const tmpTarget = path.join(questsRoot, tmpName);
+    try {
+      const handle = await open(tmpTarget, "wx");
+      try {
+        await handle.writeFile(content, "utf8");
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await rename(tmpTarget, target);
+    } catch (err) {
+      await unlink(tmpTarget).catch(() => {});
+      throw err;
+    }
   }
 }
 
@@ -262,16 +385,50 @@ completed: ${quest.completed ?? ""}
 ${notesBlock}`;
 }
 
-/** @param {Quest[]} quests */
-function nextId(quests) {
+/**
+ * @param {Quest[]} quests
+ * @param {string[]} [filenames]
+ */
+function nextId(quests, filenames = []) {
   let max = 0;
   for (const quest of quests) {
     const n = Number(quest.id);
-    if (Number.isInteger(n) && n > max) {
+    if (Number.isSafeInteger(n) && n > max) {
+      max = n;
+    }
+  }
+  for (const name of filenames) {
+    if (name.startsWith(".") || !name.endsWith(".md")) {
+      continue;
+    }
+    const match = name.match(/^(\d+)(?:-|\.md$)/);
+    if (!match) {
+      continue;
+    }
+    const n = Number(match[1]);
+    if (Number.isSafeInteger(n) && n > max) {
       max = n;
     }
   }
   return max + 1;
+}
+
+/**
+ * @param {unknown} err
+ * @param {string} code
+ */
+function isErrorCode(err, code) {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    /** @type {{ code?: unknown }} */ (err).code === code
+  );
+}
+
+/** @param {number} ms */
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /** @param {string} title */
