@@ -1,8 +1,19 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import {
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  stat,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import {
   QuestStore,
   QuestlogError,
@@ -209,4 +220,191 @@ test("resolveStoreDir prefers --dir then QUESTLOG_DIR then cwd default", () => {
     path.resolve(cwd, "from-env"),
   );
   assert.equal(resolveStoreDir(cwd, undefined, {}), path.join(cwd, ".questlog"));
+});
+
+const execFileAsync = promisify(execFile);
+const CLI_PATH = fileURLToPath(new URL("../bin/questlog.js", import.meta.url));
+
+test("concurrent add calls with identical titles produce unique IDs without overwriting", async () => {
+  const store = await tempStore();
+  const count = 10;
+
+  const created = await Promise.all(
+    Array.from({ length: count }, (_, i) =>
+      store.add("Same Title", { notes: `note-${i}` }),
+    ),
+  );
+
+  const ids = created.map((q) => Number(q.id)).sort((a, b) => a - b);
+  assert.deepEqual(
+    ids,
+    Array.from({ length: count }, (_, i) => i + 1),
+  );
+
+  const filenames = new Set(created.map((q) => q.filename));
+  assert.equal(filenames.size, count);
+
+  const listed = await store.list();
+  assert.equal(listed.length, count);
+  assert.deepEqual(
+    listed.map((q) => q.notes).sort(),
+    Array.from({ length: count }, (_, i) => `note-${i}`).sort(),
+  );
+});
+
+test("concurrent add calls with different titles produce distinct IDs", async () => {
+  const store = await tempStore();
+  const titles = [
+    "Alpha",
+    "Beta",
+    "Gamma",
+    "Delta",
+    "Epsilon",
+    "Zeta",
+    "Eta",
+    "Theta",
+    "Iota",
+    "Kappa",
+  ];
+
+  const created = await Promise.all(titles.map((title) => store.add(title)));
+  const ids = created.map((q) => Number(q.id)).sort((a, b) => a - b);
+  assert.deepEqual(
+    ids,
+    Array.from({ length: titles.length }, (_, i) => i + 1),
+  );
+
+  for (const quest of created) {
+    const fetched = await store.get(quest.id);
+    assert.equal(fetched.title, quest.title);
+    assert.equal(fetched.filename, quest.filename);
+  }
+});
+
+test("concurrent CLI add processes do not race on IDs or overwrite files", async () => {
+  const store = await tempStore();
+  const titles = [
+    "Shared Slug",
+    "Shared Slug",
+    "Shared Slug",
+    "Unique One",
+    "Unique Two",
+    "Unique Three",
+  ];
+
+  await Promise.all(
+    titles.map((title) =>
+      execFileAsync(process.execPath, [CLI_PATH, "--dir", store.rootDir, "add", title]),
+    ),
+  );
+
+  const listed = await store.list();
+  assert.equal(listed.length, titles.length);
+  assert.deepEqual(
+    listed.map((q) => Number(q.id)),
+    [1, 2, 3, 4, 5, 6],
+  );
+  assert.deepEqual(listed.map((q) => q.title).sort(), [...titles].sort());
+});
+
+test("add skips IDs of unparseable numeric-prefix files and never overwrites them", async () => {
+  const store = await tempStore();
+  await store.add("First quest");
+
+  const corruptPath = path.join(store.questsDir, "2-drink-water.md");
+  const corruptContent = "temporarily corrupted quest without frontmatter\n";
+  await writeFile(corruptPath, corruptContent, "utf8");
+
+  const emptyPath = path.join(store.questsDir, "5-empty.md");
+  await writeFile(emptyPath, "", "utf8");
+
+  const added = await store.add("Drink water");
+  assert.equal(added.id, "6");
+  assert.equal(added.filename, "6-drink-water.md");
+
+  assert.equal(await readFile(corruptPath, "utf8"), corruptContent);
+  assert.equal(await readFile(emptyPath, "utf8"), "");
+});
+
+test("writeQuest exclusive mode rejects existing files and add retries on EEXIST", async () => {
+  const store = await tempStore();
+  const first = await store.add("Collide me", { notes: "original" });
+
+  await assert.rejects(
+    () =>
+      store.writeQuest(first.filename ?? "", first, { exclusive: true }),
+    (err) => err && err.code === "EEXIST",
+  );
+
+  // Simulate an external race where nextAvailableId initially returns an already-taken ID.
+  const originalNext = store.nextAvailableId.bind(store);
+  let forcedStale = true;
+  store.nextAvailableId = async () => {
+    if (forcedStale) {
+      forcedStale = false;
+      return 1;
+    }
+    return originalNext();
+  };
+
+  const second = await store.add("Collide me", { notes: "retried" });
+  assert.equal(second.id, "2");
+  assert.equal(second.filename, "2-collide-me.md");
+
+  const firstReloaded = await store.get("1");
+  assert.equal(firstReloaded.notes, "original");
+});
+
+test("complete replaces quest file atomically via rename and leaves no temp or lock files", async () => {
+  const store = await tempStore();
+  const added = await store.add("Atomic quest", { notes: "preserve me" });
+  const questPath = path.join(store.questsDir, added.filename ?? "");
+  const beforeStat = await stat(questPath);
+
+  const done = await store.complete("1");
+  assert.equal(done.status, "completed");
+
+  const afterStat = await stat(questPath);
+  assert.notEqual(
+    afterStat.ino,
+    beforeStat.ino,
+    "expected complete() to replace file via atomic rename (new inode)",
+  );
+
+  const questFiles = await readdir(store.questsDir);
+  assert.deepEqual(questFiles, [added.filename]);
+
+  const rootEntries = await readdir(store.rootDir);
+  assert.ok(!rootEntries.includes(".lock"), "lock file should be removed");
+});
+
+test("concurrent complete calls allow only one completion", async () => {
+  const store = await tempStore();
+  await store.add("Finish once");
+
+  const results = await Promise.allSettled([
+    store.complete("1"),
+    store.complete("1"),
+  ]);
+
+  const fulfilled = results.filter((r) => r.status === "fulfilled");
+  const rejected = results.filter((r) => r.status === "rejected");
+  assert.equal(fulfilled.length, 1);
+  assert.equal(rejected.length, 1);
+  assert.ok(rejected[0].reason instanceof QuestlogError);
+  assert.equal(rejected[0].reason.code, "ALREADY_COMPLETE");
+});
+
+test("stale lock files are recovered automatically", async () => {
+  const store = await tempStore();
+  const lockPath = path.join(store.rootDir, ".lock");
+  await writeFile(lockPath, "999999\n0\n", "utf8");
+  const staleTime = new Date(Date.now() - 60_000);
+  await utimes(lockPath, staleTime, staleTime);
+
+  const quest = await store.add("Recovered after crash");
+  assert.equal(quest.id, "1");
+
+  const rootEntries = await readdir(store.rootDir);
+  assert.ok(!rootEntries.includes(".lock"));
 });
