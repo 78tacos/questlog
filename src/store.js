@@ -20,6 +20,7 @@ const STALE_LOCK_MS = 30_000;
 const LOCK_RETRY_BASE_MS = 5;
 const LOCK_RETRY_JITTER_MS = 15;
 const MAX_CREATE_ATTEMPTS = 1000;
+const STANDARD_META_KEYS = new Set(["id", "status", "created", "completed"]);
 
 const INIT_README = `# questlog
 
@@ -50,6 +51,7 @@ export class QuestlogError extends Error {
  * @property {string | null} completed
  * @property {string} title
  * @property {string} notes
+ * @property {Record<string, string>} [extraMeta]
  * @property {string} [filename]
  */
 
@@ -80,12 +82,12 @@ export class QuestStore {
    */
   async add(title, options = {}) {
     await this.ensureReady();
-    const trimmed = title.trim();
+    const trimmed = normalizeTitle(title);
     if (!trimmed) {
       throw new QuestlogError("Quest title cannot be empty.", "EMPTY_TITLE");
     }
 
-    const notes = (options.notes ?? "").trim();
+    const notes = normalizeNotes(options.notes);
     const slug = slugify(trimmed);
 
     return this.withLock(async () => {
@@ -332,56 +334,117 @@ export function resolveStoreDir(cwd, dirFlag, env = process.env) {
 }
 
 /**
+ * Collapse newlines/CRs in quest titles so single-line `# Title` headings always round-trip cleanly.
+ * @param {string} title
+ */
+function normalizeTitle(title) {
+  return String(title ?? "")
+    .replace(/[\r\n]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Normalize line endings in quest notes.
+ * @param {string | undefined} notes
+ */
+function normalizeNotes(notes) {
+  return String(notes ?? "")
+    .replace(/\r\n?/g, "\n")
+    .trim();
+}
+
+/**
  * @param {string} raw
  * @returns {Quest}
  */
 export function parseQuest(raw) {
-  const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/);
+  const cleaned = raw.replace(/^\uFEFF/, "");
+  const match = cleaned.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/);
   if (!match) {
     throw new QuestlogError("Quest file is missing frontmatter.", "INVALID_FILE");
   }
 
   /** @type {Record<string, string>} */
   const meta = {};
+  /** @type {Record<string, string>} */
+  const extraMeta = {};
   for (const line of match[1].split(/\r?\n/)) {
     const index = line.indexOf(":");
     if (index === -1) {
       continue;
     }
     const key = line.slice(0, index).trim();
+    if (!key) {
+      continue;
+    }
     const value = line.slice(index + 1).trim();
     meta[key] = value;
+    if (!STANDARD_META_KEYS.has(key)) {
+      extraMeta[key] = value;
+    }
   }
 
-  const body = match[2].trim();
-  const titleMatch = body.match(/^#\s+(.+)$/m);
-  const title = titleMatch ? titleMatch[1].trim() : "";
-  const notes = body.replace(/^#\s+.+$/m, "").trim();
+  const id = (meta.id ?? "").trim();
+  if (!id) {
+    throw new QuestlogError("Quest file is missing a valid id.", "INVALID_FILE");
+  }
+
+  const body = match[2].replace(/\r\n?/g, "\n").trim();
+  const titleMatch = body.match(/^#\s+([^\n]+)$/m);
+  const title = titleMatch ? normalizeTitle(titleMatch[1]) : "";
+  const notes = titleMatch
+    ? body
+        .replace(/^#\s+[^\n]+(?:\n|$)/m, "")
+        .trim()
+    : body;
 
   const status = meta.status === "completed" ? "completed" : "open";
   const completed = meta.completed && meta.completed !== "null" ? meta.completed : null;
 
-  return {
-    id: String(meta.id ?? ""),
+  /** @type {Quest} */
+  const quest = {
+    id,
     status,
     created: meta.created ?? "",
     completed,
     title,
     notes,
   };
+  if (Object.keys(extraMeta).length > 0) {
+    quest.extraMeta = extraMeta;
+  }
+  return quest;
 }
 
 /** @param {Quest} quest */
 export function serializeQuest(quest) {
-  const notesBlock = quest.notes ? `\n${quest.notes}\n` : "\n";
+  const safeTitle = normalizeTitle(quest.title);
+  const safeNotes = normalizeNotes(quest.notes);
+  const notesBlock = safeNotes ? `\n${safeNotes}\n` : "\n";
+  const extraLines = [];
+  if (quest.extraMeta && typeof quest.extraMeta === "object") {
+    for (const [rawKey, rawValue] of Object.entries(quest.extraMeta)) {
+      const key = String(rawKey).replace(/[\r\n:]+/g, "").trim();
+      if (!key || STANDARD_META_KEYS.has(key)) {
+        continue;
+      }
+      const value = String(rawValue ?? "").replace(/[\r\n]+/g, " ").trim();
+      extraLines.push(`${key}: ${value}`);
+    }
+  }
+  const frontmatterLines = [
+    `id: ${quest.id}`,
+    `status: ${quest.status}`,
+    `created: ${quest.created}`,
+    `completed: ${quest.completed ?? ""}`,
+    ...extraLines,
+  ];
   return `---
-id: ${quest.id}
-status: ${quest.status}
-created: ${quest.created}
-completed: ${quest.completed ?? ""}
+${frontmatterLines.join("\n")}
 ---
 
-# ${quest.title}
+# ${safeTitle}
 ${notesBlock}`;
 }
 

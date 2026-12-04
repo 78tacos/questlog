@@ -408,3 +408,69 @@ test("stale lock files are recovered automatically", async () => {
   const rootEntries = await readdir(store.rootDir);
   assert.ok(!rootEntries.includes(".lock"));
 });
+
+test("multiline titles normalize to single line and round-trip cleanly through complete()", async () => {
+  const store = await tempStore();
+  const added = await store.add("Ship release\nwith changelog\r\nnotes", {
+    notes: "Original body",
+  });
+  assert.equal(added.title, "Ship release with changelog notes");
+  assert.equal(added.notes, "Original body");
+
+  const reloaded = await store.get(added.id);
+  assert.equal(reloaded.title, "Ship release with changelog notes");
+  assert.equal(reloaded.notes, "Original body");
+
+  const completed = await store.complete(added.id);
+  assert.equal(completed.title, "Ship release with changelog notes");
+  assert.equal(completed.notes, "Original body");
+
+  const afterComplete = await store.get(added.id);
+  assert.equal(afterComplete.title, "Ship release with changelog notes");
+  assert.equal(afterComplete.notes, "Original body");
+});
+
+test("parseQuest strips UTF-8 BOM and preserves unknown frontmatter keys across complete()", async () => {
+  const store = await tempStore();
+  await store.init();
+  const bomFile = path.join(store.questsDir, "7-bom-quest.md");
+  await writeFile(
+    bomFile,
+    "\uFEFF---\r\nid: 7\r\nstatus: open\r\ncreated: 2026-01-01T00:00:00.000Z\r\ncompleted:\r\npriority: high\r\nowner: alice\r\n---\r\n\r\n# UTF-8 BOM quest\r\n\r\nSaved on Windows\r\n",
+    "utf8",
+  );
+
+  const loaded = await store.get("7");
+  assert.equal(loaded.id, "7");
+  assert.equal(loaded.title, "UTF-8 BOM quest");
+  assert.equal(loaded.notes, "Saved on Windows");
+  assert.deepEqual(loaded.extraMeta, { priority: "high", owner: "alice" });
+
+  await store.complete("7");
+  const afterComplete = await store.get("7");
+  assert.equal(afterComplete.status, "completed");
+  assert.deepEqual(afterComplete.extraMeta, { priority: "high", owner: "alice" });
+});
+
+test("parseQuest rejects frontmatter missing id and list() skips such files", async () => {
+  assert.throws(
+    () =>
+      parseQuest(
+        "---\ntitle: Not a quest\nstatus: open\n---\n\n# Just a note\n",
+      ),
+    (err) => err instanceof QuestlogError && err.code === "INVALID_FILE",
+  );
+
+  const store = await tempStore();
+  await store.add("Real quest");
+  await writeFile(
+    path.join(store.questsDir, "notes.md"),
+    "---\ntags: scratch\n---\n\n# Scratchpad\n",
+    "utf8",
+  );
+
+  const quests = await store.list({ includeCompleted: true });
+  assert.equal(quests.length, 1);
+  assert.equal(quests[0].id, "1");
+});
+
