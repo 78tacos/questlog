@@ -16,11 +16,25 @@ const DEFAULT_DIRNAME = ".questlog";
 const QUESTS_DIRNAME = "quests";
 const LOCK_FILENAME = ".lock";
 const LOCK_TIMEOUT_MS = 10_000;
-const STALE_LOCK_MS = 30_000;
+const STALE_LOCK_MS = 5_000;
 const LOCK_RETRY_BASE_MS = 5;
 const LOCK_RETRY_JITTER_MS = 15;
 const MAX_CREATE_ATTEMPTS = 1000;
+const MAX_RENAME_RETRIES = 5;
+const RETRYABLE_FS_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
 const STANDARD_META_KEYS = new Set(["id", "status", "created", "completed"]);
+
+const defaultFs = {
+  access,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  stat,
+  unlink,
+  writeFile,
+};
 
 const INIT_README = `# questlog
 
@@ -56,17 +70,23 @@ export class QuestlogError extends Error {
  */
 
 export class QuestStore {
-  /** @param {string} rootDir */
-  constructor(rootDir) {
+  /**
+   * @param {string} rootDir
+   * @param {{ lockTimeoutMs?: number, staleLockMs?: number, fs?: Partial<typeof defaultFs> }} [options]
+   */
+  constructor(rootDir, options = {}) {
     this.rootDir = path.resolve(rootDir);
     this.questsDir = path.join(this.rootDir, QUESTS_DIRNAME);
+    this.lockTimeoutMs = options.lockTimeoutMs ?? LOCK_TIMEOUT_MS;
+    this.staleLockMs = options.staleLockMs ?? STALE_LOCK_MS;
+    this.fs = options.fs ? { ...defaultFs, ...options.fs } : defaultFs;
   }
 
   async init() {
-    await mkdir(this.questsDir, { recursive: true });
+    await this.fs.mkdir(this.questsDir, { recursive: true });
     const readmePath = path.join(this.rootDir, "README.md");
     try {
-      await writeFile(readmePath, INIT_README, { encoding: "utf8", flag: "wx" });
+      await this.fs.writeFile(readmePath, INIT_README, { encoding: "utf8", flag: "wx" });
     } catch (err) {
       if (!isErrorCode(err, "EEXIST")) {
         throw err;
@@ -175,7 +195,7 @@ export class QuestStore {
 
   async ensureReady() {
     try {
-      await access(this.questsDir);
+      await this.fs.access(this.questsDir);
     } catch {
       throw new QuestlogError(
         `No questlog found at ${this.rootDir}. Run \`questlog init\` first.`,
@@ -186,14 +206,14 @@ export class QuestStore {
 
   /** @returns {Promise<Quest[]>} */
   async loadAll() {
-    const names = await readdir(this.questsDir);
+    const names = await this.fs.readdir(this.questsDir);
     /** @type {Quest[]} */
     const quests = [];
     for (const name of names) {
       if (!name.endsWith(".md")) {
         continue;
       }
-      const raw = await readFile(path.join(this.questsDir, name), "utf8");
+      const raw = await this.fs.readFile(path.join(this.questsDir, name), "utf8");
       try {
         quests.push({ ...parseQuest(raw), filename: name });
       } catch (err) {
@@ -210,7 +230,7 @@ export class QuestStore {
   /** @returns {Promise<number>} */
   async nextAvailableId() {
     const [names, quests] = await Promise.all([
-      readdir(this.questsDir),
+      this.fs.readdir(this.questsDir),
       this.loadAll(),
     ]);
     return nextId(quests, names);
@@ -233,30 +253,46 @@ export class QuestStore {
    */
   async withLock(fn) {
     const lockPath = path.join(this.rootDir, LOCK_FILENAME);
-    const deadline = Date.now() + LOCK_TIMEOUT_MS;
+    const deadline = Date.now() + this.lockTimeoutMs;
+    const token = randomBytes(12).toString("hex");
+    const lockPayload = `${process.pid}\n${Date.now()}\n${token}\n`;
 
     while (true) {
+      let handle;
       try {
-        const handle = await open(lockPath, "wx");
-        try {
-          await handle.writeFile(`${process.pid}\n${Date.now()}\n`, "utf8");
-        } finally {
-          await handle.close();
-        }
-        break;
+        handle = await this.fs.open(lockPath, "wx");
       } catch (err) {
         if (!isErrorCode(err, "EEXIST")) {
           throw err;
         }
+        let reclaimed = false;
         try {
-          const info = await stat(lockPath);
-          if (Date.now() - info.mtimeMs > STALE_LOCK_MS) {
-            await unlink(lockPath).catch(() => {});
-            continue;
+          const info = await this.fs.stat(lockPath);
+          const raw = await this.fs.readFile(lockPath, "utf8");
+          if (isStaleLock(raw, info.mtimeMs, this.staleLockMs)) {
+            const stalePath = `${lockPath}.stale.${process.pid}.${randomBytes(4).toString("hex")}`;
+            try {
+              await this.fs.rename(lockPath, stalePath);
+              await this.fs.unlink(stalePath).catch(() => {});
+              reclaimed = true;
+            } catch (reclaimErr) {
+              if (isErrorCode(reclaimErr, "ENOENT")) {
+                reclaimed = true;
+              } else {
+                try {
+                  await this.fs.unlink(lockPath);
+                  reclaimed = true;
+                } catch (unlinkErr) {
+                  if (isErrorCode(unlinkErr, "ENOENT")) {
+                    reclaimed = true;
+                  }
+                }
+              }
+            }
           }
         } catch (statErr) {
           if (isErrorCode(statErr, "ENOENT")) {
-            continue;
+            reclaimed = true;
           }
         }
         if (Date.now() >= deadline) {
@@ -265,16 +301,100 @@ export class QuestStore {
             "LOCK_TIMEOUT",
           );
         }
+        if (reclaimed) {
+          continue;
+        }
         await sleep(
           LOCK_RETRY_BASE_MS + Math.floor(Math.random() * LOCK_RETRY_JITTER_MS),
         );
+        continue;
       }
+
+      try {
+        await handle.writeFile(lockPayload, "utf8");
+      } catch (err) {
+        await handle.close().catch(() => {});
+        await this.fs.unlink(lockPath).catch(() => {});
+        throw err;
+      }
+      try {
+        await handle.close();
+      } catch (err) {
+        await this.fs.unlink(lockPath).catch(() => {});
+        throw err;
+      }
+      break;
     }
 
     try {
       return await fn();
     } finally {
-      await unlink(lockPath).catch(() => {});
+      await this.releaseLock(lockPath, lockPayload);
+    }
+  }
+
+  /**
+   * Release `.lock` only if it still contains this holder's payload.
+   * @param {string} lockPath
+   * @param {string} expectedPayload
+   */
+  async releaseLock(lockPath, expectedPayload) {
+    let delay = 5;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        const current = await this.fs.readFile(lockPath, "utf8");
+        if (current !== expectedPayload) {
+          return;
+        }
+        await this.fs.unlink(lockPath);
+        return;
+      } catch (err) {
+        if (isErrorCode(err, "ENOENT")) {
+          return;
+        }
+        const code =
+          typeof err === "object" && err !== null && "code" in err
+            ? String(/** @type {{ code?: unknown }} */ (err).code)
+            : "";
+        if (!RETRYABLE_FS_CODES.has(code)) {
+          return;
+        }
+        await sleep(delay);
+        delay = Math.min(40, delay * 2);
+      }
+    }
+  }
+
+  /**
+   * @param {string} tmpTarget
+   * @param {string} target
+   * @param {string} content
+   */
+  async replaceFile(tmpTarget, target, content) {
+    let delay = 10;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await this.fs.rename(tmpTarget, target);
+        return;
+      } catch (err) {
+        const code =
+          typeof err === "object" && err !== null && "code" in err
+            ? String(/** @type {{ code?: unknown }} */ (err).code)
+            : "";
+        if (!RETRYABLE_FS_CODES.has(code)) {
+          throw err;
+        }
+        if (attempt < MAX_RENAME_RETRIES) {
+          await sleep(delay);
+          delay = Math.min(100, delay * 2);
+          continue;
+        }
+        // On Windows, rename cannot replace a file held open without delete sharing;
+        // fall back to in-place overwrite after retries are exhausted.
+        await this.fs.writeFile(target, content, "utf8");
+        await this.fs.unlink(tmpTarget).catch(() => {});
+        return;
+      }
     }
   }
 
@@ -296,24 +416,27 @@ export class QuestStore {
 
     const content = serializeQuest(quest);
     if (options.exclusive) {
-      await writeFile(target, content, { encoding: "utf8", flag: "wx" });
+      await this.fs.writeFile(target, content, { encoding: "utf8", flag: "wx" });
       return;
     }
 
     const tmpName = `.${safeName}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
     const tmpTarget = path.join(questsRoot, tmpName);
+    let replaced = false;
     try {
-      const handle = await open(tmpTarget, "wx");
+      const handle = await this.fs.open(tmpTarget, "wx");
       try {
         await handle.writeFile(content, "utf8");
         await handle.sync();
       } finally {
         await handle.close();
       }
-      await rename(tmpTarget, target);
-    } catch (err) {
-      await unlink(tmpTarget).catch(() => {});
-      throw err;
+      await this.replaceFile(tmpTarget, target, content);
+      replaced = true;
+    } finally {
+      if (!replaced) {
+        await this.fs.unlink(tmpTarget).catch(() => {});
+      }
     }
   }
 }
@@ -487,6 +610,36 @@ function isErrorCode(err, code) {
     "code" in err &&
     /** @type {{ code?: unknown }} */ (err).code === code
   );
+}
+
+/** @param {number} pid */
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return isErrorCode(err, "EPERM");
+  }
+}
+
+/**
+ * @param {string} raw
+ * @param {number} mtimeMs
+ * @param {number} staleLockMs
+ */
+function isStaleLock(raw, mtimeMs, staleLockMs) {
+  const age = Date.now() - mtimeMs;
+  const lines = raw.split(/\r?\n/);
+  const pid = Number(lines[0]);
+  const hasPid =
+    Number.isInteger(pid) && pid > 0 && (lines.length >= 2 || age > 500);
+  if (hasPid) {
+    return !isPidAlive(pid);
+  }
+  return age > staleLockMs;
 }
 
 /** @param {number} ms */
