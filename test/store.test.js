@@ -474,3 +474,214 @@ test("parseQuest rejects frontmatter missing id and list() skips such files", as
   assert.equal(quests[0].id, "1");
 });
 
+test("withLock does not steal a live-PID lock and never unlinks a replaced lock", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "questlog-"));
+  temps.push(dir);
+  const store = new QuestStore(path.join(dir, ".questlog"), {
+    lockTimeoutMs: 120,
+    staleLockMs: 40,
+  });
+  await store.init();
+
+  // Live PID lock with old mtime must not be stolen
+  const lockPath = path.join(store.rootDir, ".lock");
+  const livePayload = `${process.pid}\n${Date.now() - 60_000}\nforeign-token\n`;
+  await writeFile(lockPath, livePayload, "utf8");
+  const oldTime = new Date(Date.now() - 60_000);
+  await utimes(lockPath, oldTime, oldTime);
+
+  await assert.rejects(() => store.add("Blocked by live owner"), (err) => {
+    assert.ok(err instanceof QuestlogError);
+    assert.equal(err.code, "LOCK_TIMEOUT");
+    return true;
+  });
+  assert.equal(await readFile(lockPath, "utf8"), livePayload);
+
+  // Release must not unlink `.lock` if its ownership token changed
+  await rm(lockPath);
+  const replacement = `${process.pid}\n${Date.now()}\nother-holder\n`;
+  await store.withLock(async () => {
+    await writeFile(lockPath, replacement, "utf8");
+  });
+  assert.equal(await readFile(lockPath, "utf8"), replacement);
+});
+
+test("withLock cleans up lock file when writeFile or close throws after open", async () => {
+  const { open: realOpen } = await import("node:fs/promises");
+  for (const failPhase of ["writeFile", "close"]) {
+    const dir = await mkdtemp(path.join(tmpdir(), "questlog-"));
+    temps.push(dir);
+    let injected = false;
+    const store = new QuestStore(path.join(dir, ".questlog"), {
+      fs: {
+        async open(filePath, flags) {
+          const handle = await realOpen(filePath, flags);
+          if (!injected && path.basename(String(filePath)) === ".lock") {
+            injected = true;
+            return {
+              async writeFile(...args) {
+                if (failPhase === "writeFile") {
+                  const err = new Error("simulated write failure");
+                  err.code = "EIO";
+                  throw err;
+                }
+                return handle.writeFile(...args);
+              },
+              async close() {
+                await handle.close();
+                if (failPhase === "close") {
+                  const err = new Error("simulated close failure");
+                  err.code = "EIO";
+                  throw err;
+                }
+              },
+            };
+          }
+          return handle;
+        },
+      },
+    });
+    await store.init();
+
+    await assert.rejects(() => store.add("Fails lock write"), (err) => err && err.code === "EIO");
+    const entries = await readdir(store.rootDir);
+    assert.ok(!entries.includes(".lock"), `lock file leaked after ${failPhase} failure`);
+
+    const quest = await store.add("Succeeds after cleanup");
+    assert.equal(quest.id, "1");
+  }
+});
+
+test("crash recovery reclaims fresh dead-PID lock immediately and empty lock before LOCK_TIMEOUT", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "questlog-"));
+  temps.push(dir);
+  const defaultStore = new QuestStore(path.join(dir, ".questlog-defaults"));
+  assert.ok(
+    defaultStore.staleLockMs < defaultStore.lockTimeoutMs,
+    "default staleLockMs must be shorter than lockTimeoutMs",
+  );
+
+  const store = new QuestStore(path.join(dir, ".questlog"), {
+    lockTimeoutMs: 600,
+    staleLockMs: 60,
+  });
+  await store.init();
+  const lockPath = path.join(store.rootDir, ".lock");
+
+  // Fresh lock file left behind by a crashed/dead PID recovers immediately
+  await writeFile(lockPath, "99999999\n" + Date.now() + "\ncrash\n", "utf8");
+  const startDead = Date.now();
+  const q1 = await store.add("Recovered from dead PID");
+  assert.equal(q1.id, "1");
+  assert.ok(Date.now() - startDead < 400);
+
+  // Fresh empty lock file becomes stale after staleLockMs and recovers before lockTimeoutMs
+  await writeFile(lockPath, "", "utf8");
+  const q2 = await store.add("Recovered from empty lock");
+  assert.equal(q2.id, "2");
+});
+
+test("unremovable stale lock sleeps and exits with LOCK_TIMEOUT instead of busy-looping", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "questlog-"));
+  temps.push(dir);
+  const { rename: realRename, unlink: realUnlink } = await import("node:fs/promises");
+  let unlinkAttempts = 0;
+
+  const store = new QuestStore(path.join(dir, ".questlog"), {
+    lockTimeoutMs: 80,
+    staleLockMs: 10,
+    fs: {
+      async rename(src, dst) {
+        if (path.basename(String(src)) === ".lock") {
+          const err = new Error("simulated EPERM rename");
+          err.code = "EPERM";
+          throw err;
+        }
+        return realRename(src, dst);
+      },
+      async unlink(target) {
+        if (path.basename(String(target)) === ".lock") {
+          unlinkAttempts += 1;
+          const err = new Error("simulated EPERM unlink");
+          err.code = "EPERM";
+          throw err;
+        }
+        return realUnlink(target);
+      },
+    },
+  });
+  await store.init();
+  const lockPath = path.join(store.rootDir, ".lock");
+  await writeFile(lockPath, "99999999\n0\nstuck\n", "utf8");
+
+  const start = Date.now();
+  await assert.rejects(() => store.add("Cannot remove lock"), (err) => {
+    assert.ok(err instanceof QuestlogError);
+    assert.equal(err.code, "LOCK_TIMEOUT");
+    return true;
+  });
+  const elapsed = Date.now() - start;
+  assert.ok(elapsed >= 70, `expected timeout wait, got ${elapsed}ms`);
+  assert.ok(unlinkAttempts < 40, `expected backoff rather than busy-loop, got ${unlinkAttempts} attempts`);
+});
+
+test("complete retries transient rename EPERM/EBUSY and falls back to in-place write on persistent Windows lock", async () => {
+  const { rename: realRename } = await import("node:fs/promises");
+
+  // Case 1: transient EPERM/EBUSY succeeds via retry and keeps atomic rename
+  {
+    const dir = await mkdtemp(path.join(tmpdir(), "questlog-"));
+    temps.push(dir);
+    let renameCalls = 0;
+    const store = new QuestStore(path.join(dir, ".questlog"), {
+      fs: {
+        async rename(src, dst) {
+          renameCalls += 1;
+          if (renameCalls <= 2) {
+            const err = new Error("transient scanner lock");
+            err.code = renameCalls === 1 ? "EPERM" : "EBUSY";
+            throw err;
+          }
+          return realRename(src, dst);
+        },
+      },
+    });
+    await store.init();
+    const added = await store.add("Transient rename lock");
+    const questPath = path.join(store.questsDir, added.filename ?? "");
+    const beforeIno = (await stat(questPath)).ino;
+
+    const done = await store.complete(added.id);
+    assert.equal(done.status, "completed");
+    assert.equal(renameCalls, 3);
+    assert.notEqual((await stat(questPath)).ino, beforeIno);
+    assert.deepEqual(await readdir(store.questsDir), [added.filename]);
+  }
+
+  // Case 2: persistent EBUSY (open file without delete sharing on Windows) falls back to in-place write
+  {
+    const dir = await mkdtemp(path.join(tmpdir(), "questlog-"));
+    temps.push(dir);
+    let renameCalls = 0;
+    const store = new QuestStore(path.join(dir, ".questlog"), {
+      fs: {
+        async rename() {
+          renameCalls += 1;
+          const err = new Error("open in editor");
+          err.code = "EBUSY";
+          throw err;
+        },
+      },
+    });
+    await store.init();
+    const added = await store.add("Open in editor", { notes: "keep notes" });
+    const done = await store.complete(added.id);
+    assert.equal(done.status, "completed");
+    assert.ok(renameCalls >= 2);
+
+    const reloaded = await store.get(added.id);
+    assert.equal(reloaded.status, "completed");
+    assert.equal(reloaded.notes, "keep notes");
+    assert.deepEqual(await readdir(store.questsDir), [added.filename]);
+  }
+});
